@@ -60,8 +60,9 @@ impl IAudioSessionEvents_Impl for SessEv_Impl {
         post(self.0, if state == AudioSessionStateExpired { EV_SESSIONS } else { EV_VOLUME });
         Ok(())
     }
-    fn OnSessionDisconnected(&self, _: AudioSessionDisconnectReason) -> Result<()> {
-        post(self.0, EV_SESSIONS);
+    fn OnSessionDisconnected(&self, why: AudioSessionDisconnectReason) -> Result<()> {
+        // The audio service restarted: every interface we hold is dead, so open the devices again.
+        post(self.0, if why == DisconnectReasonServerShutdown { EV_TOPOLOGY } else { EV_SESSIONS });
         Ok(())
     }
 }
@@ -108,7 +109,6 @@ pub struct AppRow {
     pub path: Option<String>,
     pub vol: f32,
     pub mute: bool,
-    pub device_id: String,
     pub device: String,
 }
 
@@ -307,37 +307,24 @@ impl Audio {
         self.devices.iter().flat_map(|d| d.sessions.iter()).filter(move |s| s.key == key)
     }
 
-    /// One row per executable on the current output device (Chrome often owns several sessions).
-    /// Other outputs keep their own settings and show up when you switch to them.
-    pub fn apps(&self) -> Vec<AppRow> {
+    /// One row per executable on one output device (Chrome often owns several sessions).
+    /// Windows keeps idle sessions on devices an app once used, so other devices than the
+    /// default only list the apps that are playing right now.
+    pub fn apps_on(&self, d: &Device) -> Vec<AppRow> {
         let mut rows: Vec<(AppRow, bool)> = vec![];
-        for d in self.devices.iter().filter(|d| d.is_default) {
-            for s in &d.sessions {
-                let state = unsafe { s.ctl.GetState() };
-                if state == Ok(AudioSessionStateExpired) { continue; }
-                let active = state == Ok(AudioSessionStateActive);
-                match rows.iter_mut().find(|(r, _)| r.key == s.key) {
-                    Some((r, was_active)) => {
-                        if active && !*was_active {
-                            (r.device_id, r.device, *was_active) = (d.id.clone(), d.name.clone(), true);
-                            // Volume and mute are per device, so show the ones of the device it plays on.
-                            r.vol = unsafe { s.vol.GetMasterVolume().unwrap_or(0.0) };
-                            r.mute = unsafe { s.vol.GetMute().map(|b| b.as_bool()).unwrap_or(false) };
-                        }
+        for s in &d.sessions {
+            let state = unsafe { s.ctl.GetState() };
+            if state == Ok(AudioSessionStateExpired) { continue; }
+            let active = state == Ok(AudioSessionStateActive);
+            if !active && !d.is_default { continue; }
+            let (vol, mute) = unsafe { (s.vol.GetMasterVolume().unwrap_or(0.0), s.vol.GetMute().map(|b| b.as_bool()).unwrap_or(false)) };
+            match rows.iter_mut().find(|(r, _)| r.key == s.key) {
+                Some((r, was_active)) => {
+                    if active && !*was_active {
+                        (r.vol, r.mute, *was_active) = (vol, mute, true);
                     }
-                    None => rows.push((
-                        AppRow {
-                            key: s.key.clone(),
-                            name: s.name.clone(),
-                            path: s.path.clone(),
-                            vol: unsafe { s.vol.GetMasterVolume().unwrap_or(0.0) },
-                            mute: unsafe { s.vol.GetMute().map(|b| b.as_bool()).unwrap_or(false) },
-                            device_id: d.id.clone(),
-                            device: d.name.clone(),
-                        },
-                        active,
-                    )),
                 }
+                None => rows.push((AppRow { key: s.key.clone(), name: s.name.clone(), path: s.path.clone(), vol, mute, device: d.name.clone() }, active)),
             }
         }
         let mut rows: Vec<AppRow> = rows.into_iter().map(|(r, _)| r).collect();
@@ -345,10 +332,10 @@ impl Audio {
         rows
     }
 
-    /// Peak per executable (the loudest of its sessions).
-    pub fn app_peaks(&self) -> Vec<(String, f32)> {
+    /// Peak per executable on one device (the loudest of its sessions).
+    pub fn app_peaks_on(&self, d: &Device) -> Vec<(String, f32)> {
         let mut out: Vec<(String, f32)> = vec![];
-        for s in self.devices.iter().filter(|d| d.is_default).flat_map(|d| d.sessions.iter()) {
+        for s in &d.sessions {
             let p = unsafe { s.meter.GetPeakValue().unwrap_or(0.0) };
             match out.iter_mut().find(|(k, _)| *k == s.key) {
                 Some(e) => e.1 = e.1.max(p),
@@ -356,6 +343,17 @@ impl Audio {
             }
         }
         out
+    }
+
+    /// Output devices in display order: the default first, then the others by name.
+    pub fn ordered(&self) -> Vec<&Device> {
+        let mut v: Vec<&Device> = self.devices.iter().collect();
+        v.sort_by_key(|d| (!d.is_default, d.name.to_lowercase()));
+        v
+    }
+
+    pub fn device(&self, id: &str) -> Option<&Device> {
+        self.devices.iter().find(|d| d.id == id)
     }
 
     /// Sessions of one app on one output device.
@@ -408,7 +406,9 @@ impl Audio {
                     fixes += 1;
                 }
                 let cm = unsafe { s.vol.GetMute().map(|b| b.as_bool()).unwrap_or(false) };
-                if let Some(m) = p.mute.filter(|m| cm != *m) {
+                // No pin here, but muted on another output: keep this one audible.
+                let want = p.mute.or_else(|| prefs.muted_elsewhere(&d.id, &s.key, |id| self.device(id).is_some()).then_some(false));
+                if let Some(m) = want.filter(|m| cm != *m) {
                     unsafe { let _ = s.vol.SetMute(m, ptr::null()); }
                     fixes += 1;
                 }

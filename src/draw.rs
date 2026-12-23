@@ -64,21 +64,33 @@ fn bgr(c: u32) -> COLORREF {
 
 // ---- geometry -------------------------------------------------------------
 
-pub fn row_top(s: f32, i: usize) -> f32 {
-    (PAD + i as f32 * ROW_H + if i >= 1 { GAP } else { 0.0 }) * s
+/// Unscaled top of row `i` (or the end of the list when `i == rows.len()`).
+/// Every device row except the first has a gap above it, which separates the groups.
+fn top_of(rows: &[Row], i: usize) -> f32 {
+    let mut y = PAD;
+    for k in 0..=i {
+        if k > 0 && rows.get(k).is_some_and(Row::is_device) { y += GAP; }
+        if k == i { break; }
+        y += ROW_H;
+    }
+    y
 }
 
-pub fn total_h(s: f32, nrows: usize) -> i32 {
-    let empty = if nrows <= 1 { EMPTY_H } else { 0.0 };
-    (row_top(s, nrows) + (empty + 4.0) * s).ceil() as i32
+pub fn row_top(s: f32, rows: &[Row], i: usize) -> f32 {
+    top_of(rows, i) * s
+}
+
+pub fn total_h(s: f32, rows: &[Row]) -> i32 {
+    let empty = if rows.len() <= 1 { EMPTY_H } else { 0.0 };
+    ((top_of(rows, rows.len()) + empty + 4.0) * s).ceil() as i32
 }
 
 pub fn slider_x(s: f32) -> (f32, f32) {
     (PAD * s + 40.0 * s, W * s - PAD * s - 44.0 * s)
 }
 
-pub fn center_y(s: f32, i: usize) -> f32 {
-    row_top(s, i) + 40.0 * s
+pub fn center_y(s: f32, rows: &[Row], i: usize) -> f32 {
+    row_top(s, rows, i) + 40.0 * s
 }
 
 /// Horizontal extent of the device button on an app's title line.
@@ -91,11 +103,11 @@ pub fn chip_x(s: f32) -> (f32, f32) {
 pub enum Part { Mute, Slider, Device, Body }
 
 pub fn hit(s: f32, rows: &[Row], x: f32, y: f32) -> Option<(usize, Part)> {
-    let i = (0..rows.len()).find(|&i| y >= row_top(s, i) && y < row_top(s, i) + ROW_H * s)?;
+    let i = (0..rows.len()).find(|&i| y >= row_top(s, rows, i) && y < row_top(s, rows, i) + ROW_H * s)?;
     let (x0, x1) = slider_x(s);
-    let cy = center_y(s, i);
+    let cy = center_y(s, rows, i);
     let (cl, cr) = chip_x(s);
-    let part = if rows[i].device.is_some() && y < row_top(s, i) + 26.0 * s && x >= cl && x <= cr {
+    let part = if rows[i].device.is_some() && y < row_top(s, rows, i) + 26.0 * s && x >= cl && x <= cr {
         Part::Device
     } else if (y - cy).abs() > 17.0 * s {
         Part::Body
@@ -225,10 +237,10 @@ pub fn release(g: &mut Gdi) {
 /// What the window knows that the rows do not: dpi, an active drag, meter levels, keyboard focus.
 pub struct View<'a> {
     pub dpi: u32,
-    pub drag: &'a Option<Option<String>>,
-    pub meters: &'a HashMap<Option<String>, f32>,
+    pub drag: &'a Option<Row>,
+    pub meters: &'a HashMap<String, f32>,
     pub focus: Option<usize>,
-    /// (apps scrolled off the top, apps in total)
+    /// (rows scrolled off the top, rows in total)
     pub scroll: (usize, usize),
 }
 
@@ -240,47 +252,49 @@ fn mix(a: u32, b: u32, t: f32) -> u32 {
 pub fn render(g: &mut Gdi, v: &View, rows: &[Row], hdc: HDC) {
     let (dpi, drag, meters) = (v.dpi, v.drag, v.meters);
     let s = dpi as f32 / 96.0;
-    let (w, h) = ((W * s).round() as i32, total_h(s, rows.len()));
+    let (w, h) = ((W * s).round() as i32, total_h(s, rows));
     ensure_gdi(g, dpi, hdc, w, h);
     if g.mem == 0 { return; }
     let t = theme();
     let buf = unsafe { std::slice::from_raw_parts_mut(g.bits as *mut u32, (w * h) as usize) };
     buf.fill(t.bg);
     let (x0, x1) = slider_x(s);
-    let sep = (row_top(s, 1) - GAP * s / 2.0) as i32;
-    for px in (PAD * s) as i32..((W - PAD) * s) as i32 { buf[(sep * w + px) as usize] = t.border; }
+    for i in (1..rows.len()).filter(|&i| rows[i].is_device()) {
+        let sep = (row_top(s, rows, i) - GAP * s / 2.0) as i32;
+        for px in (PAD * s) as i32..((W - PAD) * s) as i32 { buf[(sep * w + px) as usize] = t.border; }
+    }
     if let Some(i) = v.focus.filter(|i| *i < rows.len()) {
-        let top = row_top(s, i);
+        let top = row_top(s, rows, i);
         rrect(buf, w, h, ((PAD - 8.0) * s, top - 2.0 * s, (W - PAD + 8.0) * s, top + (ROW_H - 4.0) * s), 8.0 * s, mix(t.bg, t.text, 0.07));
     }
-    let shown = rows.len() - 1;
+    let shown = rows.len();
     if v.scroll.1 > shown && shown > 0 {
-        // A thin thumb on the right edge shows that the app list continues.
-        let (top, track) = (row_top(s, 1), shown as f32 * ROW_H * s);
+        // A thin thumb on the right edge shows that the list continues.
+        let (top, track) = (row_top(s, rows, 0), (row_top(s, rows, shown) - row_top(s, rows, 0)).max(1.0));
         let thumb = (track * shown as f32 / v.scroll.1 as f32).max(16.0 * s);
         let y = top + (track - thumb) * v.scroll.0 as f32 / (v.scroll.1 - shown) as f32;
         rrect(buf, w, h, ((W - 7.0) * s, y, (W - 4.0) * s, y + thumb), 1.5 * s, t.dim);
     }
     for (i, r) in rows.iter().enumerate() {
-        let cy = center_y(s, i);
+        let cy = center_y(s, rows, i);
         let frac = if r.mute { 0.0 } else { r.vol.clamp(0.0, 1.0) };
         let tx = x0 + (x1 - x0) * r.vol.clamp(0.0, 1.0);
         let fill = if r.mute { t.dim } else { t.accent };
         rrect(buf, w, h, (x0, cy - 2.0 * s, x1, cy + 2.0 * s), 2.0 * s, t.track);
         if frac > 0.0 || r.mute { rrect(buf, w, h, (x0, cy - 2.0 * s, tx.max(x0 + 4.0 * s), cy + 2.0 * s), 2.0 * s, fill); }
-        let lvl = meters.get(&r.key).copied().unwrap_or(0.0);
+        let lvl = meters.get(&r.id).copied().unwrap_or(0.0);
         if lvl > 0.0 {
             rrect(buf, w, h, (x0, cy + 13.0 * s, x0 + (x1 - x0) * lvl, cy + 15.0 * s), 1.0 * s, if r.mute { t.track } else { t.accent });
         }
         circle(buf, w, h, (tx, cy), 10.0 * s, t.ring);
         circle(buf, w, h, (tx, cy), 9.0 * s, t.card);
-        circle(buf, w, h, (tx, cy), 5.0 * s * if drag.as_ref().is_some_and(|k| *k == r.key) { 0.8 } else { 1.0 }, fill);
+        circle(buf, w, h, (tx, cy), 5.0 * s * if drag.as_ref().is_some_and(|k| k.id == r.id) { 0.8 } else { 1.0 }, fill);
     }
     let dc = HDC(g.mem as _);
     let [f_text, f_title, f_glyph, f_small] = g.fonts;
     for (i, r) in rows.iter().enumerate() {
-        let (top, cy) = (row_top(s, i), center_y(s, i));
-        let is_dev = r.key.is_none();
+        let (top, cy) = (row_top(s, rows, i), center_y(s, rows, i));
+        let is_dev = r.is_device();
         let mut tx = PAD * s;
         if !is_dev {
             let icon = r.path.as_deref().and_then(|p| icon_for(g, p));
@@ -306,8 +320,8 @@ pub fn render(g: &mut Gdi, v: &View, rows: &[Row], hdc: HDC) {
         draw_text(dc, f_glyph, if r.mute { t.dim } else { t.text }, &g, rc(PAD * s, cy - 16.0 * s, PAD * s + 32.0 * s, cy + 16.0 * s), DT_CENTER | DT_VCENTER);
         draw_text(dc, f_text, t.dim, &format!("{}", (r.vol * 100.0).round() as i32), rc(x1 + 12.0 * s, cy - 16.0 * s, (W - PAD) * s, cy + 16.0 * s), DT_RIGHT | DT_VCENTER);
     }
-    if rows.len() <= 1 {
-        let top = row_top(s, 1) - GAP * s / 2.0;
+    if rows.len() == 1 {
+        let top = row_top(s, rows, 1) - GAP * s / 2.0;
         draw_text(dc, f_text, t.dim, "No apps are playing sound", rc(PAD * s, top, (W - PAD) * s, top + EMPTY_H * s), DT_CENTER | DT_VCENTER);
     }
     unsafe { let _ = BitBlt(hdc, 0, 0, w, h, Some(dc), 0, 0, SRCCOPY); }

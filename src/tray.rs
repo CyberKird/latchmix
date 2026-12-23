@@ -24,6 +24,7 @@ const CMD_DEVICE: usize = 1000;
 struct Tray {
     icon: isize,
     bucket: i32,
+    light: bool,
     tip: String,
 }
 
@@ -106,14 +107,15 @@ fn glyph(bucket: i32) -> u16 {
 /// Create the icon, or refresh it when the level, mute state, tooltip or taskbar theme changed.
 pub fn update(hwnd: HWND, add: bool) {
     let (bucket, tip) = state();
+    let light = crate::draw::light_theme(true);
     TRAY.with(|t| {
         let mut t = t.borrow_mut();
-        if !add && t.icon != 0 && t.bucket == bucket && t.tip == tip {
+        if !add && t.icon != 0 && t.bucket == bucket && t.light == light && t.tip == tip {
             return;
         }
         let old = t.icon;
-        t.icon = make_icon(glyph(bucket), crate::draw::light_theme(true)).0 as isize;
-        (t.bucket, t.tip) = (bucket, tip);
+        t.icon = make_icon(glyph(bucket), light).0 as isize;
+        (t.bucket, t.light, t.tip) = (bucket, light, tip);
         let n = nid(hwnd, t.icon, &t.tip);
         unsafe {
             if add {
@@ -216,7 +218,10 @@ pub fn show_menu(hwnd: HWND) -> bool {
             CMD_QUIT => return true,
             c if c >= CMD_DEVICE => {
                 if let Some((id, ..)) = devices.get(c - CMD_DEVICE) {
-                    let _ = set_default_device(id);
+                    if set_default_device(id).is_ok() {
+                        // Tells Voxline, which can hold a default device in place, that you chose this one.
+                        if let Some(dir) = crate::store::dir() { let _ = std::fs::write(dir.join("picked-output"), id); }
+                    }
                 }
             }
             _ => {}

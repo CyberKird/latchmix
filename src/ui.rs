@@ -32,11 +32,13 @@ struct Ui {
     hwnd: isize,
     visible: bool,
     dpi: u32,
-    nrows: usize,
-    drag: Option<Option<String>>,
+    height: i32,
+    drag: Option<Row>,
     last_pct: Option<u8>,
-    /// Apps scrolled off the top when they do not all fit.
+    /// Rows scrolled off the top when they do not all fit.
     scroll: usize,
+    /// Wheel travel below one notch (touchpads and smooth wheels send small steps).
+    wheel: i32,
     last_hide: Option<Instant>,
     menu_open: bool,
     focus: usize,
@@ -46,7 +48,7 @@ struct Ui {
     work: RECT,
     side: Side,
     gdi: Gdi,
-    meters: HashMap<Option<String>, f32>,
+    meters: HashMap<String, f32>,
 }
 
 thread_local!(static UI: RefCell<Ui> = RefCell::new(Ui::default()));
@@ -56,35 +58,40 @@ fn ui<R>(f: impl FnOnce(&mut Ui) -> R) -> Option<R> {
 }
 
 
-/// The rows that fit the work area: the output row, then the apps from the scroll offset on.
-/// Also returns how many apps there are in total, so callers can tell when the list overflows.
-fn view() -> Option<(Vec<Row>, usize)> {
-    let all = app::with(|a| a.rows())?;
+/// How many rows starting at `off` fit into `avail` pixels (at least one).
+fn fit_from(all: &[Row], off: usize, s: f32, avail: f32) -> usize {
+    let mut n = all.len() - off;
+    while n > 1 && total_h(s, &all[off..off + n]) as f32 > avail {
+        n -= 1;
+    }
+    n
+}
+
+/// The rows that fit the work area from the scroll offset on, the total number of rows,
+/// and the largest offset that still fills the window.
+fn view() -> Option<(Vec<Row>, usize, usize)> {
+    let mut all = app::with(|a| a.rows())?;
     let (s, avail) = ui(|u| {
         let s = u.dpi as f32 / 96.0;
         (s, (u.work.bottom - u.work.top) as f32 - 2.0 * EDGE * s)
     })?;
-    let mut fit = all.len();
-    while fit > 1 && total_h(s, fit) as f32 > avail {
-        fit -= 1;
-    }
-    let (apps, shown) = (all.len() - 1, fit - 1);
-    let off = ui(|u| { u.scroll = u.scroll.min(apps - shown); u.scroll })?;
-    let mut it = all.into_iter();
-    let rows = it.next().into_iter().chain(it.skip(off).take(shown)).collect();
-    Some((rows, apps))
+    let total = all.len();
+    let max_off = (0..total).find(|&o| o + fit_from(&all, o, s, avail) >= total).unwrap_or(0);
+    let off = ui(|u| { u.scroll = u.scroll.min(max_off); u.scroll })?;
+    let n = fit_from(&all, off, s, avail);
+    let rows = all.drain(off..off + n).collect();
+    Some((rows, total, max_off))
 }
 
 fn rows() -> Option<Vec<Row>> {
     view().map(|v| v.0)
 }
 
-/// Scroll the app list by `by` rows (positive = down), clamped. Returns true if it moved.
+/// Scroll the list by `by` rows (positive = down), clamped. Returns true if it moved.
 fn scroll_by(by: i32) -> bool {
-    let Some((rows, apps)) = view() else { return false };
-    let max = (apps + 1 - rows.len()) as i32;
+    let Some((_, _, max)) = view() else { return false };
     ui(|u| {
-        let to = (u.scroll as i32 + by).clamp(0, max) as usize;
+        let to = (u.scroll as i32 + by).clamp(0, max as i32) as usize;
         std::mem::replace(&mut u.scroll, to) != to
     })
     .unwrap_or(false)
@@ -121,14 +128,15 @@ fn show(cursor: POINT) {
         u.work = mi.rcWork;
         u.side = side_of(mi.rcMonitor, mi.rcWork);
     });
-    let Some(nrows) = rows().map(|r| r.len()) else { return };
+    ui(|u| u.scroll = 0);
+    let Some(rows) = rows() else { return };
     let Some((hwnd, x, y, w, h)) = ui(|u| {
-        u.nrows = nrows;
         let s = u.dpi as f32 / 96.0;
-        let h = total_h(s, nrows);
+        let h = total_h(s, &rows);
+        u.height = h;
         u.pos = place_for(u, h);
         u.visible = true;
-        (u.focus, u.kbd, u.scroll) = (0, false, 0);
+        (u.focus, u.kbd) = (0, false);
         u.anim = Some(Instant::now());
         (u.hwnd, u.pos.0, u.pos.1, (W * s).round() as i32, h)
     }) else { return };
@@ -143,14 +151,17 @@ fn show(cursor: POINT) {
 }
 
 pub fn hide() {
-    let Some(hwnd) = ui(|u| {
+    let Some((hwnd, dragging)) = ui(|u| {
         u.visible = false;
-        u.drag = None;
+        u.wheel = 0;
+        let dragging = u.drag.take().is_some();
         u.anim = None;
         u.meters.clear();
         u.last_hide = Some(Instant::now());
-        u.hwnd
+        (u.hwnd, dragging)
     }) else { return };
+    // Closed in the middle of a drag: the volume is set, so keep it.
+    if dragging { app::with(|a| a.prefs.save()); }
     unsafe {
         let hwnd = HWND(hwnd as _);
         let _ = KillTimer(Some(hwnd), TIMER_ANIM);
@@ -164,12 +175,12 @@ pub fn hide() {
 /// Called after the audio model changed: repaint, and resize if the number of rows changed.
 pub fn refresh() {
     if !is_visible() { return; }
-    let Some(nrows) = rows().map(|r| r.len()) else { return };
+    let Some(rows) = rows() else { return };
     let moved = ui(|u| {
-        let changed = u.nrows != nrows;
-        u.nrows = nrows;
         let s = u.dpi as f32 / 96.0;
-        let h = total_h(s, nrows);
+        let h = total_h(s, &rows);
+        let changed = u.height != h;
+        u.height = h;
         u.pos = place_for(u, h);
         changed.then_some((u.hwnd, u.pos, (W * s).round() as i32, h))
     }).flatten();
@@ -203,23 +214,25 @@ fn mouse_down(hwnd: HWND, l: LPARAM) {
     let Some(rows) = rows() else { return };
     match hit(s, &rows, x, y) {
         Some((i, Part::Mute)) => {
-            app::with(|a| { a.toggle_mute(rows[i].key.as_deref()); a.prefs.save(); });
+            app::with(|a| { a.toggle_mute(&rows[i]); a.prefs.save(); });
             refresh();
         }
         Some((i, Part::Slider)) => {
-            ui(|u| { u.drag = Some(rows[i].key.clone()); u.last_pct = None; });
+            ui(|u| { u.drag = Some(rows[i].clone()); u.last_pct = None; });
             unsafe { SetCapture(hwnd); }
-            drag_to(rows[i].key.as_deref(), s, x);
+            drag_to(&rows[i], s, x);
         }
         Some((i, Part::Device)) => {
-            if let Some(key) = rows[i].key.clone() { route_menu(hwnd, &key, s, i); }
+            if rows[i].device.is_some() { route_menu(hwnd, &rows, s, i); }
         }
         _ => {}
     }
 }
 
 /// Pick the output device for one app. Windows stores the choice, so nothing is saved here.
-fn route_menu(hwnd: HWND, key: &str, s: f32, i: usize) {
+fn route_menu(hwnd: HWND, rows: &[Row], s: f32, i: usize) {
+    let Some(key) = rows[i].exe.clone() else { return };
+    let key = key.as_str();
     let Some((devices, current)) = app::with(|a| a.route_choices(key)) else { return };
     let wide = |t: &str| -> Vec<u16> { t.encode_utf16().chain([0]).collect() };
     unsafe {
@@ -230,7 +243,7 @@ fn route_menu(hwnd: HWND, key: &str, s: f32, i: usize) {
         for (k, (id, name)) in devices.iter().enumerate() {
             let _ = AppendMenuW(menu, check(current.as_deref() == Some(id)), 100 + k, PCWSTR(wide(name).as_ptr()));
         }
-        let mut p = POINT { x: chip_x(s).0 as i32, y: (row_top(s, i) + 26.0 * s) as i32 };
+        let mut p = POINT { x: chip_x(s).0 as i32, y: (row_top(s, rows, i) + 26.0 * s) as i32 };
         let _ = ClientToScreen(hwnd, &mut p);
         ui(|u| u.menu_open = true);
         let cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, p.x, p.y, Some(0), hwnd, None).0 as usize;
@@ -245,17 +258,17 @@ fn route_menu(hwnd: HWND, key: &str, s: f32, i: usize) {
     refresh();
 }
 
-fn drag_to(key: Option<&str>, s: f32, x: f32) {
+fn drag_to(row: &Row, s: f32, x: f32) {
     let pct = slider_pct(s, x);
     if ui(|u| std::mem::replace(&mut u.last_pct, Some(pct)) != Some(pct)).unwrap_or(false) {
-        app::with(|a| a.pin_vol(key, pct));
+        app::with(|a| a.pin_vol(row, pct));
         refresh();
     }
 }
 
 fn mouse_move(l: LPARAM) {
     let Some((Some(drag), s)) = ui(|u| (u.drag.clone(), u.dpi as f32 / 96.0)) else { return };
-    drag_to(drag.as_deref(), s, lparam_xy(l).0);
+    drag_to(&drag, s, lparam_xy(l).0);
 }
 
 fn mouse_up() {
@@ -267,20 +280,26 @@ fn mouse_up() {
 }
 
 fn wheel(hwnd: HWND, wp: WPARAM, l: LPARAM) {
-    let delta = (wp.0 >> 16) as i16 as i32 / 120;
+    let Some(delta) = ui(|u| {
+        u.wheel += (wp.0 >> 16) as i16 as i32;
+        let notches = u.wheel / 120;
+        u.wheel -= notches * 120;
+        notches
+    }) else { return };
+    if delta == 0 { return; }
     let mut p = POINT { x: (l.0 & 0xffff) as i16 as i32, y: ((l.0 >> 16) & 0xffff) as i16 as i32 };
     unsafe { let _ = ScreenToClient(hwnd, &mut p); }
     let Some(s) = ui(|u| u.dpi as f32 / 96.0) else { return };
-    let Some((rows, apps)) = view() else { return };
+    let Some((rows, total, _)) = view() else { return };
     let part = hit(s, &rows, p.x as f32, p.y as f32);
-    // With more apps than fit, the wheel scrolls; over a slider it still sets the volume.
-    if apps + 1 > rows.len() && !matches!(part, Some((_, Part::Slider))) {
+    // With more rows than fit, the wheel scrolls; over a slider it still sets the volume.
+    if total > rows.len() && !matches!(part, Some((_, Part::Slider))) {
         if scroll_by(-delta) { refresh(); }
         return;
     }
     if let Some((i, _)) = part {
         let pct = ((rows[i].vol * 100.0).round() as i32 + delta * 2).clamp(0, 100) as u8;
-        app::with(|a| { a.pin_vol(rows[i].key.as_deref(), pct); a.prefs.save(); });
+        app::with(|a| { a.pin_vol(&rows[i], pct); a.prefs.save(); });
         refresh();
     }
 }
@@ -301,7 +320,7 @@ fn context_menu(hwnd: HWND, l: LPARAM) {
         ui(|u| u.menu_open = false);
         let _ = DestroyMenu(menu);
         if cmd.0 == 1 {
-            app::with(|a| { a.forget(rows[i].key.as_deref()); a.prefs.save(); });
+            app::with(|a| { a.forget(&rows[i]); a.prefs.save(); });
             refresh();
         }
     }
@@ -309,30 +328,29 @@ fn context_menu(hwnd: HWND, l: LPARAM) {
 
 /// Arrows move between rows and change volume, space or M mutes, Enter opens the device menu.
 fn key_down(hwnd: HWND, vk: u16) {
-    let Some((rows, apps)) = view() else { return };
-    let (more_below, more_above) = (ui(|u| u.scroll + rows.len() < apps + 1), ui(|u| u.scroll > 0));
+    let Some((rows, total, _)) = view() else { return };
+    let (more_below, more_above) = (ui(|u| u.scroll + rows.len() < total), ui(|u| u.scroll > 0));
     let Some((focus, s)) = ui(|u| {
         u.kbd = true;
         u.focus = u.focus.min(rows.len() - 1);
         (u.focus, u.dpi as f32 / 96.0)
     }) else { return };
     let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
-    let key = rows[focus].key.clone();
     match vk {
         v if v == VK_DOWN.0 || (v == VK_TAB.0 && !shift) => {
-            if focus + 1 == rows.len() && more_below == Some(true) { scroll_by(1); } else { ui(|u| u.focus = (focus + 1) % rows.len()); }
+            if focus + 1 == rows.len() && more_below == Some(true) { scroll_by(1); } else if focus + 1 == rows.len() { ui(|u| (u.focus, u.scroll) = (0, 0)); } else { ui(|u| u.focus = focus + 1); }
         }
         v if v == VK_UP.0 || v == VK_TAB.0 => {
-            if focus == 1 && more_above == Some(true) { scroll_by(-1); } else { ui(|u| u.focus = (focus + rows.len() - 1) % rows.len()); }
+            if focus == 0 && more_above == Some(true) { scroll_by(-1); } else if focus == 0 { scroll_by(total as i32); let last = view().map_or(0, |v| v.0.len().saturating_sub(1)); ui(|u| u.focus = last); } else { ui(|u| u.focus = focus - 1); }
         }
         v if v == VK_LEFT.0 || v == VK_RIGHT.0 => {
             let step = if shift { 10 } else { 2 } * if v == VK_LEFT.0 { -1 } else { 1 };
             let pct = ((rows[focus].vol * 100.0).round() as i32 + step).clamp(0, 100) as u8;
-            app::with(|a| { a.pin_vol(key.as_deref(), pct); a.prefs.save(); });
+            app::with(|a| { a.pin_vol(&rows[focus], pct); a.prefs.save(); });
         }
-        v if v == VK_SPACE.0 || v == b'M' as u16 => { app::with(|a| { a.toggle_mute(key.as_deref()); a.prefs.save(); }); }
+        v if v == VK_SPACE.0 || v == b'M' as u16 => { app::with(|a| { a.toggle_mute(&rows[focus]); a.prefs.save(); }); }
         v if v == VK_RETURN.0 => {
-            if let (Some(k), true) = (key.as_deref(), rows[focus].device.is_some()) { route_menu(hwnd, k, s, focus); }
+            if rows[focus].device.is_some() { route_menu(hwnd, &rows, s, focus); }
         }
         _ => {}
     }
@@ -385,9 +403,9 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, l: LPARAM) -> LRESU
         WM_PAINT => unsafe {
             let mut ps = PAINTSTRUCT::default();
             let hdc = BeginPaint(hwnd, &mut ps);
-            if let Some((rows, apps)) = view() {
+            if let Some((rows, total, _)) = view() {
                 ui(|u| {
-                    let v = View { dpi: u.dpi, drag: &u.drag, meters: &u.meters, focus: u.kbd.then_some(u.focus), scroll: (u.scroll, apps) };
+                    let v = View { dpi: u.dpi, drag: &u.drag, meters: &u.meters, focus: u.kbd.then_some(u.focus), scroll: (u.scroll, total) };
                     render(&mut u.gdi, &v, &rows, hdc)
                 });
             }

@@ -22,10 +22,18 @@ use windows::{
 
 const TIMER_TOPOLOGY: usize = 1;
 const TIMER_UPDATE: usize = 2;
+/// One-shot: look again after a new session or an enforcement pause.
+const TIMER_AGAIN: usize = 3;
 const WM_SHOW_FLYOUT: u32 = WM_APP + 3;
 const NIN_SELECT: u32 = WM_USER;
 const NIN_KEYSELECT: u32 = WM_USER + 1;
 static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
+
+fn enforce(hwnd: HWND) {
+    if app::with(|a| a.enforce()) == Some(true) {
+        unsafe { SetTimer(Some(hwnd), TIMER_AGAIN, 5100, None) };
+    }
+}
 
 fn on_audio(hwnd: HWND) {
     let ev = take_events();
@@ -35,9 +43,11 @@ fn on_audio(hwnd: HWND) {
     }
     if ev & EV_SESSIONS != 0 {
         app::with(|a| a.audio.sync_sessions());
+        // Windows announces a session slightly before it can be listed.
+        unsafe { SetTimer(Some(hwnd), TIMER_AGAIN, 400, None) };
     }
     if ev & (EV_SESSIONS | EV_VOLUME) != 0 {
-        app::with(|a| a.enforce());
+        enforce(hwnd);
         tray::update(hwnd, false);
         ui::refresh();
     }
@@ -76,7 +86,15 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, l: LPARAM) -> LRESU
         }
         WM_TIMER if wp.0 == TIMER_TOPOLOGY => {
             unsafe { let _ = KillTimer(Some(hwnd), TIMER_TOPOLOGY); }
-            app::with(|a| { a.audio.rebuild(); a.enforce(); });
+            app::with(|a| { a.audio.rebuild(); a.adopt(); });
+            enforce(hwnd);
+            tray::update(hwnd, false);
+            ui::refresh();
+        }
+        WM_TIMER if wp.0 == TIMER_AGAIN => {
+            unsafe { let _ = KillTimer(Some(hwnd), TIMER_AGAIN); }
+            app::with(|a| a.audio.sync_sessions());
+            enforce(hwnd);
             tray::update(hwnd, false);
             ui::refresh();
         }
@@ -91,7 +109,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, l: LPARAM) -> LRESU
                 ui::toggle(p);
             }
             WM_MBUTTONUP => {
-                app::with(|a| { a.toggle_mute(None); a.prefs.save(); });
+                app::with(|a| { a.toggle_default_mute(); a.prefs.save(); });
                 tray::update(hwnd, false);
                 ui::refresh();
             }
@@ -141,7 +159,7 @@ fn main() -> Result<()> {
         ui::create()?;
 
         app::install(app::App::new(Audio::new(hwnd)?, store::Prefs::load()));
-        app::with(|a| a.enforce());
+        enforce(hwnd);
         tray::update(hwnd, true);
         tray::init_autostart();
         update::clean_up();

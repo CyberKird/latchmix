@@ -42,8 +42,11 @@ unsafe trait IAudioPolicyConfigFactory: IUnknown {
     unsafe fn GetPersistedDefaultAudioEndpoint(&self, pid: u32, flow: EDataFlow, role: ERole, device: *mut *mut c_void) -> HRESULT;
 }
 
+thread_local!(static FACTORY: std::cell::OnceCell<Option<IAudioPolicyConfigFactory>> = const { std::cell::OnceCell::new() });
+
+/// Looked up once: the flyout asks for every app row on every repaint.
 fn factory() -> Option<IAudioPolicyConfigFactory> {
-    unsafe { RoGetActivationFactory(&HSTRING::from("Windows.Media.Internal.AudioPolicyConfig")).ok() }
+    FACTORY.with(|c| c.get_or_init(|| unsafe { RoGetActivationFactory(&HSTRING::from("Windows.Media.Internal.AudioPolicyConfig")).ok() }).clone())
 }
 
 pub fn available() -> bool {
@@ -74,5 +77,52 @@ pub fn get(pid: u32) -> Option<String> {
         let s = h.to_string();
         let id = s.strip_prefix(MMDEVAPI)?.strip_suffix(RENDER)?;
         Some(id.to_string())
+    }
+}
+
+#[cfg(test)]
+mod probe {
+    use super::*;
+    use windows::Win32::System::Com::*;
+
+    unsafe fn sessions(en: &IMMDeviceEnumerator) -> Vec<(String, u32, i32)> {
+        let mut out = vec![];
+        let list = en.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE).unwrap();
+        for i in 0..list.GetCount().unwrap() {
+            let d = list.Item(i).unwrap();
+            let id = d.GetId().unwrap().to_string().unwrap();
+            let mgr: IAudioSessionManager2 = d.Activate(CLSCTX_ALL, None).unwrap();
+            let e = mgr.GetSessionEnumerator().unwrap();
+            for j in 0..e.GetCount().unwrap() {
+                let c: IAudioSessionControl2 = e.GetSession(j).unwrap().cast().unwrap();
+                out.push((id[id.len() - 8..].to_string(), c.GetProcessId().unwrap_or(0), c.GetState().map(|s| s.0).unwrap_or(-1)));
+            }
+        }
+        out
+    }
+
+    #[test]
+    #[ignore]
+    fn probe_set_get() {
+        let pid: u32 = std::env::var("LM_PID").unwrap().parse().unwrap();
+        let target: usize = std::env::var("LM_DEV").unwrap().parse().unwrap();
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            let en: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).unwrap();
+            let list = en.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE).unwrap();
+            let f = factory().expect("no factory");
+            println!("all sessions: {:?}", sessions(&en));
+            let id = list.Item(target as u32).unwrap().GetId().unwrap().to_string().unwrap();
+            let h = HSTRING::from(format!("{MMDEVAPI}{id}{RENDER}"));
+            let raw = std::mem::transmute_copy::<HSTRING, *mut c_void>(&h);
+            f.SetPersistedDefaultAudioEndpoint(pid, eRender, eMultimedia, raw).ok().unwrap();
+            f.SetPersistedDefaultAudioEndpoint(pid, eRender, eConsole, raw).ok().unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(1500));
+            println!("target ...{} after set: {:?}", &id[id.len() - 8..], sessions(&en).into_iter().filter(|s| s.1 == pid).collect::<Vec<_>>());
+            f.SetPersistedDefaultAudioEndpoint(pid, eRender, eMultimedia, null_mut()).ok().unwrap();
+            f.SetPersistedDefaultAudioEndpoint(pid, eRender, eConsole, null_mut()).ok().unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(1500));
+            println!("after reset: {:?}", sessions(&en).into_iter().filter(|s| s.1 == pid).collect::<Vec<_>>());
+        }
     }
 }

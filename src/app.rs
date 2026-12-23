@@ -29,9 +29,13 @@ pub fn with<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
     APP.with(|c| c.try_borrow_mut().ok().and_then(|mut b| b.as_mut().map(f)))
 }
 
-/// One slider row. `key` is None for the output device, the exe name for an app.
+/// One slider row: an output device (`exe` is None) or an app playing on one.
+/// `id` is the pref key, so it is unique per device and per app on that device.
+#[derive(Clone)]
 pub struct Row {
-    pub key: Option<String>,
+    pub id: String,
+    pub dev: String,
+    pub exe: Option<String>,
     pub name: String,
     pub path: Option<String>,
     pub vol: f32,
@@ -39,6 +43,12 @@ pub struct Row {
     pub pinned: bool,
     /// Where an app plays, shown as a button. None when there is nothing to choose from.
     pub device: Option<String>,
+}
+
+impl Row {
+    pub fn is_device(&self) -> bool {
+        self.exe.is_none()
+    }
 }
 
 /// "Speakers (Realtek Audio)" -> "Speakers": the part in brackets is the driver name.
@@ -52,90 +62,98 @@ impl App {
             prefs.migrate(&d.id);
         }
         let now = Instant::now();
-        App { audio, prefs, burst: 0, burst_start: now, pause_until: now }
+        let mut a = App { audio, prefs, burst: 0, burst_start: now, pause_until: now };
+        a.adopt();
+        a
     }
 
-    /// The output device an app row is on (where it plays, preferring an active session).
-    fn app_device(&self, key: &str) -> Option<String> {
-        self.audio.apps().into_iter().find(|a| a.key == key).map(|a| a.device_id)
-    }
-
-    fn pref_key(&self, row: Option<&str>) -> Option<String> {
-        match row {
-            Some(k) => self.app_device(k).map(|d| app_key(&d, k)),
-            None => self.audio.default_device().map(|d| dev_key(&d.id)),
+    /// Remember the connected devices by name and carry pins over to a device that got a new id.
+    pub fn adopt(&mut self) {
+        let live: Vec<(String, String)> = self.audio.devices.iter().map(|d| (d.id.clone(), d.name.clone())).collect();
+        if self.prefs.adopt(&live) {
+            self.prefs.save();
         }
     }
 
+    /// Short name of a device, or the full one when two connected devices share the short one.
+    fn label<'a>(&self, name: &'a str) -> &'a str {
+        let short = short_name(name);
+        if self.audio.devices.iter().filter(|d| short_name(&d.name) == short).count() > 1 { name } else { short }
+    }
+
+    /// Every active output device with its own volume and mute, each followed by the apps playing on it.
+    /// The default device comes first.
     pub fn rows(&self) -> Vec<Row> {
-        let Some(d) = self.audio.default_device() else {
-            return vec![Row { key: None, name: "No output device".into(), path: None, vol: 0.0, mute: false, pinned: false, device: None }];
-        };
-        let pinned = |k: String| self.prefs.get(&k) != Default::default();
-        let mut rows = vec![Row {
-            key: None,
-            name: d.name.clone(),
-            path: None,
-            vol: d.vol(),
-            mute: d.mute(),
-            pinned: pinned(dev_key(&d.id)),
-            device: None,
-        }];
+        if self.audio.devices.is_empty() {
+            return vec![Row { id: String::new(), dev: String::new(), exe: None, name: "No output device".into(), path: None, vol: 0.0, mute: false, pinned: false, device: None }];
+        }
+        let pinned = |k: &str| self.prefs.get(k) != Default::default();
         let routable = self.audio.devices.len() > 1 && routing::available();
-        rows.extend(self.audio.apps().into_iter().map(|a| Row {
-            pinned: pinned(app_key(&a.device_id, &a.key)),
-            device: routable.then(|| short_name(&a.device).to_string()),
-            key: Some(a.key),
-            name: a.name,
-            path: a.path,
-            vol: a.vol,
-            mute: a.mute,
-        }));
+        let mut rows = vec![];
+        for d in self.audio.ordered() {
+            let id = dev_key(&d.id);
+            rows.push(Row { pinned: pinned(&id), id, dev: d.id.clone(), exe: None, name: d.name.clone(), path: None, vol: d.vol(), mute: d.mute(), device: None });
+            rows.extend(self.audio.apps_on(d).into_iter().map(|a| {
+                let id = app_key(&d.id, &a.key);
+                // Windows moves a running stream only when it starts again, so the button shows
+                // where the app is set to play, marked with an arrow while it is still elsewhere.
+                let label = routable.then(|| match self.chosen(&a.key) {
+                    Some(c) if c.id != d.id => format!("→ {}", self.label(&c.name)),
+                    Some(c) => self.label(&c.name).to_string(),
+                    None => self.label(&a.device).to_string(),
+                });
+                Row { pinned: pinned(&id), id, dev: d.id.clone(), device: label, exe: Some(a.key), name: a.name, path: a.path, vol: a.vol, mute: a.mute }
+            }));
+        }
         rows
     }
 
-    /// Raw peaks for the visible rows, same keys as `rows()`.
-    pub fn peaks(&self) -> Vec<(Option<String>, f32)> {
-        let Some(d) = self.audio.default_device() else { return vec![] };
-        let mut v = vec![(None, d.peak())];
-        v.extend(self.audio.app_peaks().into_iter().map(|(k, p)| (Some(k), p)));
+    /// The device an app was sent to with the device button, if any.
+    fn chosen(&self, exe: &str) -> Option<&crate::audio::Device> {
+        let id = self.audio.pids(exe).first().and_then(|p| routing::get(*p))?;
+        self.audio.device(&id)
+    }
+
+    /// Raw peaks for all rows, same ids as `rows()`.
+    pub fn peaks(&self) -> Vec<(String, f32)> {
+        let mut v = vec![];
+        for d in &self.audio.devices {
+            v.push((dev_key(&d.id), d.peak()));
+            v.extend(self.audio.app_peaks_on(d).into_iter().map(|(k, p)| (app_key(&d.id, &k), p)));
+        }
         v
     }
 
     /// Set and pin a volume. Moving the slider while muted unmutes, like Windows does.
-    pub fn pin_vol(&mut self, row: Option<&str>, pct: u8) {
-        let Some(pk) = self.pref_key(row) else { return };
-        let Some(d) = self.audio.default_device() else { return };
+    pub fn pin_vol(&mut self, row: &Row, pct: u8) {
+        let Some(d) = self.audio.device(&row.dev) else { return };
         let v = pct.min(100) as f32 / 100.0;
-        let dev = row.and_then(|k| self.app_device(k)).unwrap_or_default();
-        let muted = match row {
+        let muted = match &row.exe {
             Some(k) => {
-                self.audio.set_app_vol(&dev, k, v);
-                self.audio.apps().iter().any(|a| a.key == k && a.mute)
+                self.audio.set_app_vol(&row.dev, k, v);
+                self.audio.apps_on(d).iter().any(|a| a.key == *k && a.mute)
             }
             None => {
                 d.set_vol(v);
                 d.mute()
             }
         };
-        self.prefs.set_vol(&pk, pct);
+        self.prefs.set_vol(&row.id, pct);
         if muted {
-            match row {
-                Some(k) => self.audio.set_app_mute(&dev, k, false),
+            match &row.exe {
+                Some(k) => self.audio.set_app_mute(&row.dev, k, false),
                 None => d.set_mute(false),
             }
-            self.prefs.set_mute(&pk, None);
+            self.prefs.set_mute(&row.id, None);
         }
     }
 
-    pub fn toggle_mute(&mut self, row: Option<&str>) {
-        let Some(pk) = self.pref_key(row) else { return };
-        let Some(d) = self.audio.default_device() else { return };
-        let dev = row.and_then(|k| self.app_device(k)).unwrap_or_default();
-        let now_muted = match row {
+    pub fn toggle_mute(&mut self, row: &Row) {
+        let Some(d) = self.audio.device(&row.dev) else { return };
+        let now_muted = match &row.exe {
             Some(k) => {
-                let m = !self.audio.apps().iter().any(|a| a.key == k && a.mute);
-                self.audio.set_app_mute(&dev, k, m);
+                let m = !self.audio.apps_on(d).iter().any(|a| a.key == *k && a.mute);
+                self.audio.set_app_mute(&row.dev, k, m);
                 m
             }
             None => {
@@ -144,12 +162,21 @@ impl App {
                 m
             }
         };
-        self.prefs.set_mute(&pk, Some(now_muted));
+        self.prefs.set_mute(&row.id, Some(now_muted));
+    }
+
+    /// Mute or unmute the current default output (tray middle click).
+    pub fn toggle_default_mute(&mut self) {
+        let Some(d) = self.audio.default_device() else { return };
+        let m = !d.mute();
+        d.set_mute(m);
+        let key = dev_key(&d.id);
+        self.prefs.set_mute(&key, Some(m));
     }
 
     /// Output devices to offer for an app, and the one it is pinned to (None = follows default).
     pub fn route_choices(&self, key: &str) -> (Vec<(String, String)>, Option<String>) {
-        let devices = self.audio.devices.iter().map(|d| (d.id.clone(), short_name(&d.name).to_string())).collect();
+        let devices = self.audio.devices.iter().map(|d| (d.id.clone(), self.label(&d.name).to_string())).collect();
         let current = self.audio.pids(key).first().and_then(|p| routing::get(*p));
         (devices, current)
     }
@@ -159,18 +186,17 @@ impl App {
         routing::set(&self.audio.pids(key), device_id);
     }
 
-    pub fn forget(&mut self, row: Option<&str>) {
-        if let Some(pk) = self.pref_key(row) {
-            self.prefs.forget(&pk);
-        }
+    pub fn forget(&mut self, row: &Row) {
+        self.prefs.forget(&row.id);
     }
 
     /// Re-apply pinned values. A runaway fight with an app that keeps resetting itself
-    /// pauses enforcement for a few seconds instead of spinning.
-    pub fn enforce(&mut self) {
+    /// pauses enforcement for a few seconds instead of spinning. Returns true while paused:
+    /// the caller tries again later, since no event may come after the pause.
+    pub fn enforce(&mut self) -> bool {
         let now = Instant::now();
         if now < self.pause_until {
-            return;
+            return true;
         }
         let fixes = self.audio.enforce(&self.prefs);
         if now - self.burst_start > Duration::from_secs(1) {
@@ -180,6 +206,8 @@ impl App {
         self.burst += fixes;
         if self.burst > 40 {
             self.pause_until = now + Duration::from_secs(5);
+            return true;
         }
+        false
     }
 }

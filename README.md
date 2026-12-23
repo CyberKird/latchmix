@@ -12,13 +12,13 @@ It is written in Rust against the Win32 and Core Audio APIs directly. No runtime
 
 ## What it does
 
-- **Left click** the tray icon: a flyout with the master volume and mute of the current output device, plus one slider and mute button per app that has an audio session on that device. Pick another output in the right-click menu to see and set that one. A thin level bar under each slider shows the live output peak (60 dB scale). Mouse wheel over a row changes it in 2% steps. When more apps are playing than fit on screen, the wheel scrolls the list (a thin bar on the right edge shows it continues) and still sets the volume over a slider; the arrow keys scroll too.
+- **Left click** the tray icon: a flyout with every output device, each with its own volume and mute, followed by the apps playing on it. The default device comes first. A thin level bar under each slider shows the live output peak (60 dB scale). Mouse wheel over a row changes it in 2% steps. When more apps are playing than fit on screen, the wheel scrolls the list (a thin bar on the right edge shows it continues) and still sets the volume over a slider; the arrow keys scroll too.
 - **Device button on each app row**: send that app to another output device, or back to "Default (follow Windows)". This is the same per-app setting as Windows' *Sound > Volume mixer*, so Windows remembers it and other tools see it. The app then appears under that output.
 - **Middle click** the tray icon: mute or unmute the current output device.
 - **Right click** the tray icon: pick the default output device (the active one is checked); only your click changes it, Latchmix never does it by itself. Every output keeps its own volume and app settings. The same menu has *Start with Windows*, *Update automatically* and *Check for updates now*.
 - **Remembers what you set.** Moving a slider or pressing mute pins that value for that output device or for that app on that output device. Every output keeps its own settings: the same app can sit at 30% on the speakers and 80% on the headphones, and switching outputs brings back what you set there. A small pin shows next to pinned rows. Right click a row and choose *Forget saved volume and mute* to unpin it.
 - **Keeps it.** Any outside change to a pinned value is reverted immediately, including the Windows volume keys and apps that reset their own volume.
-- **Re-applies on start and on arrival.** Pinned values are applied at launch and whenever the device or app appears again.
+- **Re-applies on start and on arrival.** Pinned values are applied at launch and whenever the device or app appears again. If Windows gives a device a new ID (driver, port or cable change), its pins are carried over by name.
 - **Keyboard**: arrows move between rows, left and right change the volume (2%, hold Shift for 10%), Space or M mutes, Enter opens the device menu of an app, Esc closes.
 - Follows the system light/dark theme and accent color, per-monitor DPI, and a taskbar on any edge.
 - Starting it again while it is running opens the flyout of the running copy.
@@ -48,11 +48,11 @@ The result is a single ~410 KB executable. The file icon and version info are em
 
 ## Where settings live
 
-`%APPDATA%\latchmix\prefs.tsv`, one line per pinned item: `key<TAB>volume percent<TAB>mute`. A `-` means "not pinned". It is plain text and safe to edit while the app is closed. Nothing is sent anywhere, except the update check described below.
+`%APPDATA%\latchmix\prefs.tsv`, one line per pinned item: `key<TAB>volume percent<TAB>mute`. A `-` means "not pinned". Lines starting with `name:` remember device names. `picked-output` holds the output last chosen in the menu, so [Voxline](https://github.com/CyberKird/voxline) can follow it. It is plain text and safe to edit while the app is closed. Nothing is sent anywhere, except the update check described below.
 
 ## How it stays light
 
-- Everything is event driven. Core Audio callbacks (endpoint volume, session volume and state, new sessions, device changes) only post a message to the main window, and bursts are coalesced into one. There are no timers and no polling while the flyout is closed. While it is open, one 33 ms timer reads the level meters and repaints only when a bar moved.
+- Everything is event driven. Core Audio callbacks (endpoint volume, session volume and state, new sessions, device changes) only post a message to the main window, and bursts are coalesced into one. There is no polling while the flyout is closed, only a single delayed second look after a new session or a paused correction. While it is open, one 33 ms timer reads the level meters and repaints only when a bar moved.
 - The flyout is one window drawn with GDI into a memory bitmap. Shapes are anti-aliased by a small signed-distance rasteriser. The bitmap and fonts are freed when the flyout closes.
 - A correction loop breaker pauses enforcement for 5 seconds if something keeps fighting a pinned value.
 
